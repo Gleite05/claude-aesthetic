@@ -1,4 +1,4 @@
-# Vidro REAL atrás da janela do Claude.
+﻿# Vidro REAL atrás da janela do Claude.
 # Uma janela-fantasma com o acrílico do Windows 11 (o desfoque dos menus do sistema) segue a janela do Claude,
 # colada por baixo dela; o Claude fica semi-transparente, e o que se vê através dele é o desktop
 # desfocado AO VIVO (wallpaper, janelas por trás, tudo).
@@ -50,6 +50,10 @@ public class Vidro : Form {
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
   [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+  [DllImport("wtsapi32.dll")] static extern bool WTSRegisterSessionNotification(IntPtr h, int flags);
+  [DllImport("wtsapi32.dll")] static extern bool WTSUnRegisterSessionNotification(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
+  [DllImport("user32.dll")] static extern bool UnregisterPowerSettingNotification(IntPtr h);
 
   const int GWL_EXSTYLE = -20;
   const long WS_EX_LAYERED = 0x80000;
@@ -65,12 +69,23 @@ public class Vidro : Form {
   IntPtr hookFg = IntPtr.Zero, hookTarget = IntPtr.Zero;
   int corner = -1;
   readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+  // O Windows às vezes perde o acrílico de uma janela que nunca está ativa (ecrã de bloqueio, pedido do UAC,
+  // ecrã a desligar, troca de monitor): fica preto e o Claude parece opaco. Nesses momentos a janela é
+  // recriada do zero, que é o que repõe o desfoque.
+  readonly System.Windows.Forms.Timer heal = new System.Windows.Forms.Timer();
+  IntPtr hookDesk = IntPtr.Zero, powerReg = IntPtr.Zero;
+  bool started;
+  int display = -1;             // último estado do ecrã visto (0 desligado, 1 ligado, 2 escurecido)
+  DateTime lastHeal = DateTime.MinValue;
+  static Guid DisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
   public Vidro(byte active, byte idle, EventWaitHandle stop) {
     this.active = active;
     this.idle = idle;
     fade.Interval = 15;
     fade.Tick += delegate { Fade(); };
+    heal.Interval = 1500; // deixar o DWM assentar antes de recriar
+    heal.Tick += delegate { heal.Stop(); lastHeal = DateTime.Now; if (!IsDisposed) RecreateHandle(); };
     this.stop = stop;
     proc = OnWinEvent;
     FormBorderStyle = FormBorderStyle.None;
@@ -98,6 +113,18 @@ public class Vidro : Form {
   protected override void WndProc(ref Message msg) {
     if (msg.Msg == 0x86) msg.WParam = (IntPtr)1;
     if (msg.Msg == 0x1A && msg.LParam != IntPtr.Zero && Marshal.PtrToStringUni(msg.LParam) == "ImmersiveColorSet") ApplyMode(false);
+    if (msg.Msg == 0x2B1) { int w = msg.WParam.ToInt32(); if (w == 1 || w == 3 || w == 8) Heal(); }   // sessão ligada / desbloqueada
+    if (msg.Msg == 0x31E || msg.Msg == 0x7E) Heal();                                                 // DWM reiniciou / monitores mudaram
+    if (msg.Msg == 0x218) {
+      int w = msg.WParam.ToInt32();
+      if (w == 0x7 || w == 0x12) Heal();                                                              // voltou da suspensão
+      if (w == 0x8013 && msg.LParam != IntPtr.Zero) {                                                 // ecrã voltou a ligar
+        // O Windows manda o estado atual logo ao registar: só conta a passagem de desligado/escurecido a ligado.
+        int d = Marshal.ReadInt32(msg.LParam, 20);
+        if (d == 1 && display != -1 && display != 1) Heal();
+        display = d;
+      }
+    }
     base.WndProc(ref msg);
   }
 
@@ -126,6 +153,18 @@ public class Vidro : Form {
     if (!force && target != IntPtr.Zero && IsWindow(target)) fade.Start(); // a opacidade acompanha o modo
   }
 
+  // Nunca mais de uma recriação a cada 10 s: uma janela nova recebe avisos ao nascer e não pode entrar em ciclo.
+  void Heal() {
+    if ((DateTime.Now - lastHeal).TotalSeconds < 10) return;
+    heal.Stop(); heal.Start();
+  }
+
+  protected override void OnHandleDestroyed(EventArgs e) {
+    WTSUnRegisterSessionNotification(Handle);
+    if (powerReg != IntPtr.Zero) { UnregisterPowerSettingNotification(powerReg); powerReg = IntPtr.Zero; }
+    base.OnHandleDestroyed(e);
+  }
+
   protected override void OnHandleCreated(EventArgs e) {
     base.OnHandleCreated(e);
     // Acrílico do Windows 11 (DWMSBT_TRANSIENTWINDOW) em toda a janela, em modo escuro. O fundo preto do GDI
@@ -134,8 +173,14 @@ public class Vidro : Form {
     m.l = m.r = m.t = m.b = -1;
     DwmExtendFrameIntoClientArea(Handle, ref m);
     ApplyMode(true);
+    corner = -1;
+    WTSRegisterSessionNotification(Handle, 0);
+    powerReg = RegisterPowerSettingNotification(Handle, ref DisplayState, 0);
+    if (started) { Sync(); return; } // recriada pelo Heal: o resto já está montado
+    started = true;
 
     hookFg = SetWinEventHook(3, 3, IntPtr.Zero, proc, 0, 0, 0); // foreground mudou: refazer a ordem
+    hookDesk = SetWinEventHook(0x20, 0x20, IntPtr.Zero, proc, 0, 0, 0); // troca de ambiente (UAC, bloqueio)
     timer.Interval = 250;
     timer.Tick += delegate {
       if (stop.WaitOne(0)) { Close(); return; }
@@ -147,6 +192,7 @@ public class Vidro : Form {
   }
 
   void OnWinEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time) {
+    if (ev == 0x20) { Heal(); return; }
     if (ev == 3 || (hwnd == target && idObject == 0)) Sync();
   }
 
@@ -243,6 +289,8 @@ public class Vidro : Form {
   protected override void OnFormClosed(FormClosedEventArgs e) {
     timer.Stop();
     fade.Stop();
+    heal.Stop();
+    if (hookDesk != IntPtr.Zero) UnhookWinEvent(hookDesk);
     if (hookFg != IntPtr.Zero) UnhookWinEvent(hookFg);
     if (hookTarget != IntPtr.Zero) UnhookWinEvent(hookTarget);
     if (target != IntPtr.Zero && IsWindow(target)) Opaque(target);
