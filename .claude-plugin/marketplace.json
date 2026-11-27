@@ -1,0 +1,12 @@
+{
+  "name": "claude-aesthetic",
+  "owner": { "name": "Gleite05" },
+  "metadata": { "description": "Personalização visual do Claude Desktop: vidro real e balões estilo iMessage." },
+  "plugins": [
+    {
+      "name": "liquid-glass",
+      "source": "./liquid-glass",
+      "description": "Tema Liquid Glass para o Claude Desktop: claro/escuro a seguir o sistema, balões estilo iMessage com brilho de vidro, sons discretos."
+    }
+  ]
+}

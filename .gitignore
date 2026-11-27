@@ -1,0 +1,4 @@
+.claude-plugin/types/
+liquid-glass/.claude-plugin/types/
+*.log
+.DS_Store

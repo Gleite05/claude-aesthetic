@@ -1,0 +1,9 @@
+{
+  "name": "liquid-glass",
+  "version": "1.0.1",
+  "description": "Vidro real para a app de desktop (o desfoque ao vivo vem do vidro.ps1), claro ou escuro a seguir o Windows: balões estilo iMessage com brilho de vidro, sons discretos e linhas de ferramentas sóbrias. Nada por cima da caixa de mensagem.",
+  "license": "MIT",
+  "author": {
+    "name": "Gleite05"
+  }
+}
